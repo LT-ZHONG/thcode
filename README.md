@@ -1,0 +1,123 @@
+# thcode
+
+终端 AI 编程助手，原生兼容私有 TokenHub 网关（OpenAI 兼容 Chat Completions 协议、流式 SSE、工具调用循环）。
+
+## 目录结构
+
+```
+thcode/
+├── pyproject.toml           # 打包与入口点（thcode 命令）
+├── README.md
+├── thcode/
+│   ├── cli.py               # 参数解析、REPL、exec、doctor 子命令
+│   ├── config.py            # 配置加载：环境变量 > ~/.thcode/config.toml > 默认值
+│   ├── client.py            # TokenHub HTTP 客户端：SSE 解析、tool_calls 分片合并、重试与错误提示
+│   ├── agent.py             # Agent 工具调用循环、arguments 容错、最大轮次保护
+│   ├── context.py           # 历史消息中较早 tool 输出的自动截断
+│   ├── tools.py             # 内置工具：read_file/write_file/replace_in_file/search_files/run_shell、审批
+│   ├── security.py          # workspace 路径边界校验（含符号链接逃逸）
+│   ├── diff.py              # 写文件/替换前的 diff 预览
+│   └── ui.py                # rich 终端渲染与确认交互
+└── tests/                   # pytest 单元测试（mock 响应，不访问真实网关）
+```
+
+## 安装
+
+```bash
+cd /home/sti/Github/thcode
+.venv/bin/pip install -e .
+# 之后可直接使用
+.venv/bin/thcode --help
+# 或激活虚拟环境后使用全局命令 thcode
+source .venv/bin/activate
+thcode --help
+```
+
+## 配置
+
+优先级：**环境变量 > `~/.thcode/config.toml` > 默认值**
+
+环境变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `TOKENHUB_BASE_URL` | 网关地址，默认 `https://tokenhub.susu-ai.xyz/v1`（带不带 `/v1` 均可） |
+| `TOKENHUB_API_KEY` | `Authorization: Bearer <API_KEY>` |
+| `TOKENHUB_PROXY_TOKEN` | `X-Proxy-Token`（Caddy 边缘鉴权） |
+| `TOKENHUB_MODEL` | 默认模型，如 `openai/gpt-6.2-sol` |
+
+`~/.thcode/config.toml` 示例：
+
+```toml
+base_url = "https://tokenhub.susu-ai.xyz/v1"
+api_key = "sk-tzbq5itn"
+proxy_token = "078de6b7"
+model = "openai/gpt-6.2-sol"
+auto_approve = false       # 仅在明确开启时跳过写文件/执行命令的确认
+max_tool_rounds = 15       # 单轮用户输入内允许的最大连续工具调用轮次
+request_timeout = 120.0
+max_read_lines = 2000
+max_tool_output_chars = 30000
+tool_history_budget_chars = 60000
+keep_recent_tool_results = 4
+```
+
+> 建议把 `config.toml` 权限设为 `chmod 600 ~/.thcode/config.toml`。
+
+## 使用
+
+```bash
+# 交互式 REPL（Alt+Enter 换行，Enter 提交；行尾加 \ 回车也可换行）
+thcode
+thcode --model openai/gpt-6.2-sol --auto-approve
+
+# 单次非交互执行
+thcode exec "列出当前目录的文件并总结项目结构"
+thcode exec --auto-approve "把 README.md 里的 TODO 改成 DONE"
+
+# 网关连通性自检（推荐先跑这个）
+thcode doctor
+```
+
+内置斜杠命令：`/help`、`/clear`、`/model <name>`、`/exit`（`/quit`）。
+
+### 工具与审批
+
+| 工具 | 说明 | 默认审批 |
+| --- | --- | --- |
+| `read_file` | 按行号读取文件，支持 `start_line/end_line`，限制最大行数 | 自动执行 |
+| `write_file` | 新建/覆盖文件，写前展示 diff 预览 | 需确认 |
+| `replace_in_file` | 精确替换唯一匹配的文本 | 需确认 |
+| `search_files` | 优先 `rg`，否则 Python 搜索，自动忽略 `.git`/`node_modules`/`__pycache__` 等 | 自动执行 |
+| `run_shell` | 在工作目录执行 shell，超长输出头尾截断 | 需确认 |
+
+审批提示：`[y] 执行 / [n] 拒绝 / [a] 本会话自动放行该工具`。
+只对 `write_file`、`replace_in_file`、`run_shell` 生效；非交互环境（如 `exec` 且 stdin 非 TTY）默认拒绝，除非加 `--auto-approve`。
+所有文件工具都会校验路径必须位于当前工作目录（解析符号链接后）内，越界一律拒绝。
+
+## 测试
+
+```bash
+.venv/bin/python -m pytest -q
+```
+
+测试覆盖：SSE 流式 `tool_calls` 分片按 `index` 合并、并行工具调用、非法 JSON 容错（错误回传给模型）、路径越界/符号链接逃逸拦截、审批与自动放行、429/5xx 退避重试、401/403/404 错误提示、工具输出历史截断。
+
+## 常见报错排查
+
+- **HTTP 403（响应体为空，server: Caddy）**：Caddy 边缘层拒绝，通常是 `X-Proxy-Token` 不正确，或当前出口 IP 未在网关白名单内。先核对 `TOKENHUB_PROXY_TOKEN` 与 `config.toml`；仍为空 403 时检查网关侧该 token 是否仍有效及 IP 限制。
+- **HTTP 401**：`Authorization: Bearer` 的 API Key 无效或缺失，检查 `TOKENHUB_API_KEY`。
+- **HTTP 404**：`BASE_URL` 或模型名错误；BASE_URL 应类似 `https://tokenhub.susu-ai.xyz/v1`。
+- **HTTP 429 / 5xx**：自动指数退避重试（默认 3 次，尊重 `Retry-After`），持续失败时打印网关错误信息。
+- **工具参数解析失败**：不会崩溃，错误文本会作为 `role: tool` 回传给模型让其自我修正。
+- **达到最大轮次**：默认 15 轮，可通过配置或 `--max-rounds` 调整；达到上限后会要求模型直接总结。
+
+## 自检命令
+
+```bash
+TOKENHUB_BASE_URL="https://tokenhub.susu-ai.xyz/v1" \
+TOKENHUB_API_KEY="sk-tzbq5itn" \
+TOKENHUB_PROXY_TOKEN="078de6b7" \
+TOKENHUB_MODEL="openai/gpt-6.2-sol" \
+.venv/bin/thcode doctor
+```
