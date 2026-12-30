@@ -1,0 +1,202 @@
+"""The agent tool-calling loop."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .client import GatewayError, StreamResult, TokenHubClient
+from .config import Config
+from .context import assistant_message_with_tool_calls, shrink_tool_outputs, tool_message
+from .tools import ToolExecutor, openai_tools
+
+SYSTEM_PROMPT = """你是一个运行在用户终端里的编程助手 (thcode)。
+
+工作目录: {workspace}
+
+你可以使用以下工具来读取、修改代码并执行命令：
+- read_file: 读取文件（带行号）
+- write_file: 新建或覆盖文件
+- replace_in_file: 精确替换文件中的一段文本
+- search_files: 搜索代码
+- run_shell: 在 workspace 内执行 shell 命令
+
+规则：
+1. 修改文件前先用 read_file 确认内容；替换时 old_text 必须唯一匹配。
+2. 路径一律相对于工作目录，不要使用绝对路径或 ../ 越界访问。
+3. 工具调用参数必须是合法 JSON。若工具返回 ERROR，请阅读错误信息并修正后重试。
+4. 回答使用简洁的中文，代码和命令保持原样。完成任务后简述你做了什么。
+"""
+
+
+def parse_tool_arguments(raw: str) -> tuple[dict[str, Any], str | None]:
+    """Parse tool_call arguments with tolerance for gateway quirks.
+
+    Returns ``(args, error)``. On failure ``args`` is empty and ``error`` is a
+    human/model readable message.
+    """
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return {}, None
+    if isinstance(raw, dict):
+        return raw, None
+    if not isinstance(raw, str):
+        return {}, f"无法解析的 arguments 类型：{type(raw).__name__}"
+    text = raw.strip()
+    # Strip markdown code fences some models wrap arguments in.
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else text
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3]
+        text = text.strip()
+        if text.startswith("json"):
+            text = text[4:].lstrip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {}, (
+            f"arguments 不是合法 JSON（{exc.msg} at pos {exc.pos}）。"
+            f"请重新以合法 JSON 对象调用工具。收到的原始参数：{raw[:500]}"
+        )
+    if not isinstance(parsed, dict):
+        return {}, f"arguments 必须是 JSON 对象，收到的是 {type(parsed).__name__}。原始参数：{raw[:300]}"
+    return parsed, None
+
+
+@dataclass
+class Agent:
+    config: Config
+    client: TokenHubClient
+    executor: ToolExecutor
+    ui: Any
+    messages: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.messages:
+            self.reset()
+
+    def reset(self) -> None:
+        self.messages = [
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT.format(workspace=self.executor.workspace),
+            }
+        ]
+
+    def set_model(self, model: str) -> None:
+        self.config.model = model
+
+    def run_turn(self, user_input: str) -> str:
+        """Run one user turn, including any tool-calling loop. Returns final text."""
+        self.messages.append({"role": "user", "content": user_input})
+        tools = openai_tools()
+        rounds = 0
+        final_text = ""
+
+        while True:
+            self.messages = shrink_tool_outputs(
+                self.messages,
+                budget_chars=self.config.tool_history_budget_chars,
+                keep_recent=self.config.keep_recent_tool_results,
+            )
+            self.ui.begin_stream()
+            result = self.client.stream_chat(
+                model=self.config.model,
+                messages=self.messages,
+                tools=tools,
+                on_text=self.ui.stream_text,
+                on_warning=self.ui.warn,
+                on_retry=self.ui.warn,
+            )
+            self.ui.end_stream()
+
+            if not result.tool_calls:
+                final_text = result.content
+                self.messages.append({"role": "assistant", "content": final_text or ""})
+                return final_text
+
+            self.messages.append(assistant_message_with_tool_calls(result.content, result.tool_calls))
+            if rounds >= self.config.max_tool_rounds:
+                note = (
+                    f"已达到最大工具调用轮次（{self.config.max_tool_rounds}），停止继续调用工具。"
+                )
+                self.ui.warn(note)
+                for call in result.tool_calls:
+                    self.messages.append(
+                        tool_message(
+                            call.get("id") or "call_0",
+                            f"ERROR: {note} 请直接总结当前进展并结束回答。",
+                        )
+                    )
+                # Give the model one final chance to wrap up without tools.
+                self.ui.begin_stream()
+                result = self.client.stream_chat(
+                    model=self.config.model,
+                    messages=self.messages,
+                    tools=None,
+                    on_text=self.ui.stream_text,
+                    on_warning=self.ui.warn,
+                    on_retry=self.ui.warn,
+                )
+                self.ui.end_stream()
+                final_text = result.content
+                self.messages.append({"role": "assistant", "content": final_text or ""})
+                return final_text
+
+            rounds += 1
+            self._execute_tool_calls(result)
+
+    def _execute_tool_calls(self, result: StreamResult) -> None:
+        for index, call in enumerate(result.tool_calls):
+            call_id = call.get("id") or f"call_{index}"
+            fn = call.get("function") or {}
+            name = fn.get("name") or ""
+            raw_args = fn.get("arguments")
+
+            self.ui.print()
+            args, error = parse_tool_arguments(raw_args)
+            if error:
+                self.ui.tool_call(name or "<unknown>", {}, "(参数解析失败)")
+                self.ui.tool_result(False, error.splitlines()[0])
+                self.messages.append(tool_message(call_id, f"ERROR: {error}"))
+                continue
+
+            summary = _args_summary(name, args)
+            self.ui.tool_call(name, args, summary)
+            if not name:
+                self.messages.append(tool_message(call_id, "ERROR: 工具调用缺少 function.name。"))
+                continue
+
+            detail = _args_detail(name, args)
+            if detail:
+                self.ui.info(detail)
+            outcome = self.executor.execute(name, args)
+            self.ui.tool_result(outcome.ok, outcome.summary)
+            self.messages.append(
+                tool_message(call_id, outcome.content if outcome.ok else outcome.content)
+            )
+
+
+def _args_summary(name: str, args: dict[str, Any]) -> str:
+    if name in ("read_file", "write_file", "replace_in_file", "search_files") and "path" in args:
+        return f"{args.get('path')}"
+    if name == "search_files":
+        return repr(args.get("pattern"))
+    if name == "run_shell":
+        cmd = str(args.get("cmd", ""))
+        return cmd if len(cmd) <= 100 else cmd[:100] + "…"
+    return ""
+
+
+def _args_detail(name: str, args: dict[str, Any]) -> str:
+    if name == "read_file":
+        return f"  行 {args.get('start_line') or 1}..{args.get('end_line') or 'end'}"
+    if name == "replace_in_file":
+        old = str(args.get("old_text", ""))
+        return f"  替换：{old[:80]!r}" + ("…" if len(old) > 80 else "")
+    if name == "search_files":
+        return f"  路径：{args.get('path') or '.'}"
+    return ""
+
+
+__all__ = ["Agent", "GatewayError", "parse_tool_arguments", "SYSTEM_PROMPT"]
