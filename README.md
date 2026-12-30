@@ -1,6 +1,9 @@
 # thcode
 
-终端 AI 编程助手，原生兼容私有 TokenHub 网关（OpenAI 兼容 Chat Completions 协议、流式 SSE、工具调用循环）。
+终端 AI 编程助手，原生兼容私有 TokenHub 网关：
+- OpenAI 兼容 Chat Completions 协议
+- 流式 SSE
+- 工具调用循环
 
 ## 目录结构
 
