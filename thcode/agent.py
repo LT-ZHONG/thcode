@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .client import GatewayError, StreamResult, TokenHubClient
+from .client import GatewayError, StreamResult, TokenHubClient, Usage
 from .config import Config
 from .context import assistant_message_with_tool_calls, shrink_tool_outputs, tool_message
 from .images import build_user_content
@@ -93,6 +93,8 @@ class Agent:
     session_store: SessionStore | None = None
     session_id: str | None = None
     autosave: bool = True
+    turn_usage: Usage = field(default_factory=Usage)
+    session_usage: Usage = field(default_factory=Usage)
 
     def __post_init__(self) -> None:
         if not self.messages:
@@ -116,6 +118,18 @@ class Agent:
         """Reset context and begin a fresh session file (used by /clear)."""
         self.reset()
         self.session_id = new_session_id()
+        self.session_usage = Usage()
+
+    def _record_usage(self, result: StreamResult) -> None:
+        if result.usage is None:
+            return
+        self.turn_usage.add(result.usage)
+        self.session_usage.add(result.usage)
+
+    def _report_usage(self) -> None:
+        if self.turn_usage.is_empty and self.session_usage.is_empty:
+            return
+        self.ui.usage(self.turn_usage, self.session_usage)
 
     def save_session(self) -> None:
         if self.session_store is None or not self.session_id:
@@ -161,6 +175,7 @@ class Agent:
         tools = self._tool_schemas()
         rounds = 0
         final_text = ""
+        self.turn_usage = Usage()
 
         while True:
             self.messages = shrink_tool_outputs(
@@ -178,11 +193,13 @@ class Agent:
                 on_retry=self.ui.warn,
             )
             self.ui.end_stream()
+            self._record_usage(result)
 
             if not result.tool_calls:
                 final_text = result.content
                 self.messages.append({"role": "assistant", "content": final_text or ""})
                 self._autosave()
+                self._report_usage()
                 return final_text
 
             self.messages.append(assistant_message_with_tool_calls(result.content, result.tool_calls))
@@ -209,9 +226,11 @@ class Agent:
                     on_retry=self.ui.warn,
                 )
                 self.ui.end_stream()
+                self._record_usage(result)
                 final_text = result.content
                 self.messages.append({"role": "assistant", "content": final_text or ""})
                 self._autosave()
+                self._report_usage()
                 return final_text
 
             rounds += 1

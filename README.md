@@ -102,6 +102,13 @@ thcode --no-save exec "..."       # 不保存本次会话
 - 恢复：`--continue` 恢复最近一次，`--resume <id>` 恢复指定会话；REPL 内 `/sessions` 列历史、`/resume [id]` 恢复。恢复时保留当前系统提示（技能可能已变化），并按会话记录的模型恢复。
 - `--no-save` 关闭自动保存（测试脚本/一次性任务适用）。
 
+### Token 用量统计
+
+- 请求体自动携带 `stream_options: {"include_usage": true}`，从 SSE 结尾块解析 `usage`（`prompt_tokens` / `completion_tokens` / `total_tokens`）。
+- 每轮结束在回复下方打印一行：`本轮 tokens: prompt=… completion=… total=… · 会话累计 tokens: …`（工具调用循环中多次 API 请求会累加为同一轮）。
+- 网关若不支持 `stream_options` 返回 HTTP 400，自动去掉该字段重试并记住（本次会话后续请求不再发送），打印一条降级提示；与本字段无关的 400 照常报错。
+- `/clear` 开启新会话时会重置会话累计值；网关完全不返回 `usage` 时不显示该行，也不报错。
+
 ### 技能（skills）
 
 技能是一份可复用的操作手册（Markdown + frontmatter），模型按需加载，不占用常驻上下文。

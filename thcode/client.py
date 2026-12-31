@@ -57,10 +57,49 @@ def describe_http_error(status: int, body: str = "") -> tuple[str, str]:
 
 
 @dataclass
+class Usage:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+    def add(self, other: "Usage") -> None:
+        self.prompt_tokens += other.prompt_tokens
+        self.completion_tokens += other.completion_tokens
+        self.total_tokens += other.total_tokens
+
+    @property
+    def is_empty(self) -> bool:
+        return self.prompt_tokens == 0 and self.completion_tokens == 0 and self.total_tokens == 0
+
+    def format(self) -> str:
+        return (
+            f"tokens: prompt={self.prompt_tokens} "
+            f"completion={self.completion_tokens} total={self.total_tokens}"
+        )
+
+
+def parse_usage(raw: Any) -> Usage | None:
+    if not isinstance(raw, dict):
+        return None
+    def _int(value: Any) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    prompt = _int(raw.get("prompt_tokens"))
+    completion = _int(raw.get("completion_tokens"))
+    total = _int(raw.get("total_tokens")) or prompt + completion
+    usage = Usage(prompt, completion, total)
+    return None if usage.is_empty else usage
+
+
+@dataclass
 class StreamResult:
     content: str = ""
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     finish_reason: str | None = None
+    usage: Usage | None = None
 
 
 def iter_sse_payloads(lines: Iterable[str]) -> Iterator[str]:
@@ -152,6 +191,7 @@ class TokenHubClient:
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
         self._sleep = sleep_fn or time.sleep
+        self.include_usage = True
         self._client = httpx.Client(timeout=timeout, transport=transport)
 
     def close(self) -> None:
@@ -184,6 +224,7 @@ class TokenHubClient:
         acc = ToolCallAccumulator()
         content_parts: list[str] = []
         finish_reason: str | None = None
+        usage: Usage | None = None
 
         with self._client.stream(
             "POST", self.url, headers=self.headers(), json=payload
@@ -194,6 +235,7 @@ class TokenHubClient:
                 exc = GatewayError(message, status=response.status_code, hint=hint)
                 exc.retryable = response.status_code in RETRYABLE_STATUS  # type: ignore[attr-defined]
                 exc.retry_after = response.headers.get("Retry-After")  # type: ignore[attr-defined]
+                exc.body = body  # type: ignore[attr-defined]
                 raise exc
 
             for payload_text in iter_sse_payloads(response.iter_lines()):
@@ -209,6 +251,9 @@ class TokenHubClient:
                     continue
                 if not isinstance(chunk, dict):
                     continue
+                chunk_usage = parse_usage(chunk.get("usage"))
+                if chunk_usage is not None:
+                    usage = chunk_usage
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -232,6 +277,7 @@ class TokenHubClient:
             content="".join(content_parts),
             tool_calls=acc.result(),
             finish_reason=finish_reason,
+            usage=usage,
         )
 
     def stream_chat(
@@ -243,7 +289,12 @@ class TokenHubClient:
         on_warning: Callable[[str], None] | None = None,
         on_retry: Callable[[str], None] | None = None,
     ) -> StreamResult:
-        """Send a streaming chat completion request with bounded retries."""
+        """Send a streaming chat completion request with bounded retries.
+
+        Requests ``stream_options: {"include_usage": true}`` so the gateway
+        reports token usage. If the gateway rejects that field with HTTP 400,
+        the option is dropped for the rest of this client's lifetime.
+        """
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -251,19 +302,26 @@ class TokenHubClient:
         }
         if tools:
             payload["tools"] = tools
+        if self.include_usage:
+            payload["stream_options"] = {"include_usage": True}
 
         last_error: GatewayError | None = None
-        for attempt in range(self.max_retries + 1):
+        attempt = 0
+        while attempt <= self.max_retries:
             try:
                 return self.request_stream(payload, on_text=on_text, on_warning=on_warning)
             except GatewayError as exc:
                 last_error = exc
+                if self._maybe_disable_usage(payload, exc, on_warning):
+                    # Retry immediately without stream_options (does not consume a retry).
+                    continue
                 if not getattr(exc, "retryable", False) or attempt >= self.max_retries:
                     raise
                 delay = self._delay_for(attempt, getattr(exc, "retry_after", None))
                 if on_retry:
                     on_retry(f"{exc} 将在 {delay:.1f}s 后重试（第 {attempt + 1}/{self.max_retries} 次）")
                 self._sleep(delay)
+                attempt += 1
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_error = GatewayError(
                     f"网络错误：{type(exc).__name__}: {exc}",
@@ -275,6 +333,30 @@ class TokenHubClient:
                 if on_retry:
                     on_retry(f"网络异常，将在 {delay:.1f}s 后重试（第 {attempt + 1}/{self.max_retries} 次）")
                 self._sleep(delay)
+                attempt += 1
 
         assert last_error is not None
         raise last_error
+
+    def _maybe_disable_usage(
+        self,
+        payload: dict[str, Any],
+        exc: GatewayError,
+        on_warning: Callable[[str], None] | None,
+    ) -> bool:
+        """If a 400 was caused by stream_options, drop it and return True."""
+        if exc.status != 400 or "stream_options" not in payload:
+            return False
+        body = getattr(exc, "body", "") or ""
+        lowered = body.lower()
+        mentions_option = any(
+            key in lowered
+            for key in ("stream_options", "include_usage", "stream option", "unknown field", "unrecognized")
+        )
+        if body and not mentions_option:
+            return False
+        payload.pop("stream_options", None)
+        self.include_usage = False
+        if on_warning:
+            on_warning("网关不支持 stream_options/include_usage（HTTP 400），已降级：本次会话不再请求 token 用量。")
+        return True

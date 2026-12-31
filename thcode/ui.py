@@ -110,6 +110,13 @@ class UI:
             return
         self.console.print(Syntax(text, language, theme="ansi_dark", word_wrap=True))
 
+    def usage(self, turn_usage, session_usage=None) -> None:
+        """Show per-turn token usage (and optionally the session total)."""
+        turn_line = f"本轮 {turn_usage.format()}"
+        if session_usage is not None and not session_usage.is_empty:
+            turn_line += f" · 会话累计 {session_usage.format()}"
+        self.info(turn_line)
+
     # --------------------------------------------------------------- prompts
     def ask(self, prompt: str, choices: Iterable[str] = ("y", "n", "a")) -> str:
         allowed = "/".join(choices)
