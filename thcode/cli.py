@@ -23,6 +23,7 @@ HELP_TEXT = """\
   /skills          列出可用技能（skill）
   /sessions        列出当前工作目录的历史会话
   /resume [id]     恢复指定会话（不带 id 则恢复最近一次）
+  /undo [n]        撤销最近 n 次文件修改（默认 1 次）；不带 n 显示可撤销列表
   /image <path>    为下一条消息附加图片（可多次使用；清除用 /image clear）
   /exit, /quit     退出（也可 Ctrl-D）
 
@@ -204,6 +205,8 @@ def _handle_slash(line: str, agent: Agent, ui: UI, pending_images: list[str] | N
         _list_sessions(agent, ui)
     elif command == "/resume":
         _resume_session(agent, ui, rest)
+    elif command == "/undo":
+        _undo(agent, ui, rest)
     elif command == "/image":
         if pending_images is None:
             ui.warn("/image 仅在交互模式下可用。")
@@ -228,6 +231,30 @@ def _handle_slash(line: str, agent: Agent, ui: UI, pending_images: list[str] | N
     else:
         ui.warn(f"未知命令：{command}，输入 /help 查看可用命令。")
     return True
+
+
+def _undo(agent: Agent, ui: UI, rest: str) -> None:
+    executor = agent.executor
+    if rest in ("list", "ls"):
+        ui.print(executor.undo_describe())
+        return
+    count = 1
+    if rest:
+        try:
+            count = max(1, int(rest))
+        except ValueError:
+            ui.warn("用法：/undo [次数]；输入 /undo list 查看可撤销列表。")
+            return
+    if not executor.undo_stack:
+        ui.info("没有可撤销的修改。")
+        return
+    for _ in range(count):
+        result = executor.undo()
+        if not result.ok:
+            if count == 1:
+                ui.warn(result.content)
+            break
+        ui.print(result.content)
 
 
 def _list_skills(agent: Agent, ui: UI) -> None:

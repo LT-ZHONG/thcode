@@ -103,6 +103,15 @@ class Agent:
             self.session_store = SessionStore()
         if not self.session_id:
             self.session_id = new_session_id()
+        self._bind_undo()
+
+    def _bind_undo(self) -> None:
+        store = self.session_store
+        if store is None or not self.session_id:
+            return
+        self.executor.undo_path = store.undo_path(self.session_id, self.executor.workspace)
+        self.executor.undo_stack = []
+        self.executor.load_undo()
 
     def reset(self) -> None:
         self.messages = [
@@ -119,6 +128,7 @@ class Agent:
         self.reset()
         self.session_id = new_session_id()
         self.session_usage = Usage()
+        self._bind_undo()
 
     def _record_usage(self, result: StreamResult) -> None:
         if result.usage is None:
@@ -146,6 +156,7 @@ class Agent:
         # Keep the fresh system prompt (skills/flags may have changed since).
         self.messages = [self.messages[0]] + [m for m in messages if m.get("role") != "system"]
         self.session_id = session_id
+        self._bind_undo()
         if meta.get("model"):
             self.config.model = str(meta["model"])
 

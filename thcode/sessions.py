@@ -88,6 +88,9 @@ class SessionStore:
     def assets_dir(self, session_id: str, workspace: Path | str) -> Path:
         return self.workspace_root(workspace) / f"{session_id}.assets"
 
+    def undo_path(self, session_id: str, workspace: Path | str) -> Path:
+        return self.workspace_root(workspace) / f"{session_id}.undo.json"
+
     def exists(self, session_id: str, workspace: Path | str) -> bool:
         return self.session_path(session_id, workspace).is_file()
 

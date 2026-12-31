@@ -9,6 +9,7 @@ import re
 import shutil
 import signal
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -223,6 +224,10 @@ class ToolExecutor:
         self.max_output_chars = max_output_chars
         self.skills = skills if skills is not None else SkillRegistry()
         self.session_approved: set[str] = set()
+        # Undo stack: each entry is a snapshot of a file before it was modified.
+        self.undo_stack: list[dict[str, Any]] = []
+        self.undo_path: Path | None = None
+        self.max_undo_entries: int = 200
 
     # ------------------------------------------------------------ approval
     def needs_approval(self, name: str) -> bool:
@@ -320,6 +325,7 @@ class ToolExecutor:
         preview = diff_summary(display_path(path, self.workspace), old, content)
         if not self._decide("write_file", preview):
             return ToolResult(False, "用户拒绝了写入操作。", "已拒绝")
+        self._record_undo(path, "write_file")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         summary = f"已写入 {display_path(path, self.workspace)}（{len(content.splitlines())} 行，{len(content.encode('utf-8'))} 字节）"
@@ -345,9 +351,84 @@ class ToolExecutor:
         preview = diff_summary(display_path(path, self.workspace), text, new_content)
         if not self._decide("replace_in_file", preview):
             return ToolResult(False, "用户拒绝了替换操作。", "已拒绝")
+        self._record_undo(path, "replace_in_file")
         path.write_text(new_content, encoding="utf-8")
         summary = f"已替换 {display_path(path, self.workspace)}"
         return ToolResult(True, summary + "\n" + preview, summary)
+
+    # ---------------------------------------------------------------- undo
+    def _record_undo(self, path: Path, tool: str) -> None:
+        """Snapshot ``path`` before modification so /undo can restore it."""
+        rel = display_path(path, self.workspace)
+        existed = path.is_file()
+        content = path.read_text(encoding="utf-8", errors="replace") if existed else ""
+        entry = {
+            "path": rel,
+            "tool": tool,
+            "existed": existed,
+            "content": content,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        self.undo_stack.append(entry)
+        if len(self.undo_stack) > self.max_undo_entries:
+            del self.undo_stack[: len(self.undo_stack) - self.max_undo_entries]
+        self._save_undo()
+
+    def _save_undo(self) -> None:
+        if self.undo_path is None:
+            return
+        try:
+            self.undo_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.undo_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.undo_stack, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.undo_path)
+        except OSError:
+            pass
+
+    def load_undo(self) -> None:
+        if self.undo_path is None or not self.undo_path.is_file():
+            return
+        try:
+            data = json.loads(self.undo_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if isinstance(data, list):
+            self.undo_stack = [e for e in data if isinstance(e, dict) and "path" in e]
+
+    def undo(self) -> ToolResult:
+        """Restore the file from the most recent snapshot."""
+        if not self.undo_stack:
+            return ToolResult(False, "没有可撤销的修改。", "无可撤销")
+        entry = self.undo_stack.pop()
+        rel = str(entry.get("path", ""))
+        tool = entry.get("tool", "修改")
+        try:
+            path = self._resolve(rel)
+        except (ToolError, PathEscapeError) as exc:
+            self.undo_stack.append(entry)
+            return ToolResult(False, f"ERROR: {exc}", "已拒绝")
+        if entry.get("existed"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(entry.get("content", "")), encoding="utf-8")
+            message = f"已撤销 {tool}：{rel} 已恢复为修改前内容"
+        else:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            message = f"已撤销 {tool}：{rel}（该文件为新建，已删除）"
+        self._save_undo()
+        return ToolResult(True, message, f"已撤销 {rel}")
+
+    def undo_describe(self) -> str:
+        if not self.undo_stack:
+            return "没有可撤销的修改。"
+        lines = [f"可撤销的修改（{len(self.undo_stack)}，最近在前）："]
+        for entry in reversed(self.undo_stack[-10:]):
+            lines.append(
+                f"  [{entry.get('timestamp', '')}] {entry.get('tool', '')}  {entry.get('path', '')}"
+            )
+        return "\n".join(lines)
 
     def _search_files(self, args: dict[str, Any]) -> ToolResult:
         pattern = args.get("pattern")

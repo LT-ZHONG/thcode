@@ -117,6 +117,13 @@ thcode --no-save exec "..."       # 不保存本次会话
 - `exec` 模式下按 Ctrl-C：打印「已中断」并以退出码 130 结束。
 - 意外的其他异常同样会回滚半截的本轮消息，不会留下悬空的 `tool_calls`。
 
+### 撤销修改（/undo）
+
+- `write_file` / `replace_in_file` 每次真正写入前，会把修改前的完整内容记入撤销栈（`run_shell` 不纳入，影响面不可控）。
+- REPL 中 `/undo` 撤销最近一次文件修改并恢复原内容（若文件是新建的则删除）；`/undo 3` 连续撤销 3 次；`/undo list` 查看可撤销列表。
+- 撤销栈落盘在会话目录 `<session-id>.undo.json`，配合 `--continue` / `--resume` 可在重启后继续撤销；`/clear` 开启新会话时清空撤销栈。
+- 被拒绝的写入不会进入撤销栈。
+
 ### 技能（skills）
 
 技能是一份可复用的操作手册（Markdown + frontmatter），模型按需加载，不占用常驻上下文。
