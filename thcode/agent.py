@@ -10,6 +10,7 @@ from .client import GatewayError, StreamResult, TokenHubClient, Usage
 from .config import Config
 from .context import assistant_message_with_tool_calls, shrink_tool_outputs, tool_message
 from .images import build_user_content
+from .instructions import load_instructions, render_instructions
 from .sessions import SessionStore, new_session_id
 from .tools import ToolExecutor, openai_tools
 
@@ -29,7 +30,7 @@ SYSTEM_PROMPT = """你是一个运行在用户终端里的编程助手 (thcode)�
 2. 路径一律相对于工作目录，不要使用绝对路径或 ../ 越界访问。
 3. 工具调用参数必须是合法 JSON。若工具返回 ERROR，请阅读错误信息并修正后重试。
 4. 回答使用简洁的中文，代码和命令保持原样。完成任务后简述你做了什么。
-{skills_section}
+{instructions_section}{skills_section}
 """
 
 
@@ -75,12 +76,17 @@ SKILLS_SECTION = """
 """
 
 
-def build_system_prompt(workspace: Any, skills: Any = None) -> str:
+def build_system_prompt(workspace: Any, skills: Any = None, instructions: Any = None) -> str:
     catalog = ""
     if skills:
         catalog = skills.catalog_text()
     section = SKILLS_SECTION.format(skills_catalog=catalog) if catalog else ""
-    return SYSTEM_PROMPT.format(workspace=workspace, skills_section=section)
+    instructions_section = ""
+    if instructions:
+        instructions_section = render_instructions(instructions, workspace)
+    return SYSTEM_PROMPT.format(
+        workspace=workspace, skills_section=section, instructions_section=instructions_section
+    )
 
 
 @dataclass
@@ -118,7 +124,9 @@ class Agent:
             {
                 "role": "system",
                 "content": build_system_prompt(
-                    self.executor.workspace, getattr(self.executor, "skills", None)
+                    self.executor.workspace,
+                    getattr(self.executor, "skills", None),
+                    load_instructions(self.executor.workspace),
                 ),
             }
         ]

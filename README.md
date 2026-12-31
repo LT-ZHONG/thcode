@@ -18,6 +18,7 @@ thcode/
 │   ├── agent.py             # Agent 工具调用循环、arguments 容错、最大轮次保护
 │   ├── skills.py            # 技能（skill）发现与 SKILL.md frontmatter 解析
 │   ├── sessions.py          # 会话持久化：JSONL 保存/加载/列表、图片资源外置
+│   ├── instructions.py      # 自动读取 AGENTS.md / CLAUDE.md 并注入 system prompt
 │   ├── images.py            # 图片校验、base64 编码、OpenAI image_url 多模态块
 │   ├── context.py           # 历史消息中较早 tool 输出的自动截断
 │   ├── tools.py             # 内置工具：read_file/write_file/replace_in_file/search_files/run_shell、审批
@@ -123,6 +124,13 @@ thcode --no-save exec "..."       # 不保存本次会话
 - REPL 中 `/undo` 撤销最近一次文件修改并恢复原内容（若文件是新建的则删除）；`/undo 3` 连续撤销 3 次；`/undo list` 查看可撤销列表。
 - 撤销栈落盘在会话目录 `<session-id>.undo.json`，配合 `--continue` / `--resume` 可在重启后继续撤销；`/clear` 开启新会话时清空撤销栈。
 - 被拒绝的写入不会进入撤销栈。
+
+### 项目说明（AGENTS.md）
+
+- 启动/重置会话时自动读取当前工作区及其仓库根（含 `.git` / `pyproject.toml` / `package.json` 等标记的最近上级目录）中的 `AGENTS.md`，注入到 system prompt 的「项目说明」段；无 `AGENTS.md` 时回退读取同目录的 `CLAUDE.md`，两者都存在时优先 `AGENTS.md`。
+- 仓库根与工作区两级文件可同时生效（上层在前）；单文件超过 16 KB（或 12000 字符）会截断并标注。
+- 只读取固定文件名，符号链接指向搜索范围之外时会被忽略。
+- 仅在创建/重置会话（启动、`/clear`、`/resume`）时读取；修改 `AGENTS.md` 后重启会话或 `/clear` 生效。
 
 ### 技能（skills）
 
