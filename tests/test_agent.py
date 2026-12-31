@@ -79,7 +79,16 @@ def make_agent(tmp_path: Path, script, **cfg) -> tuple[Agent, ScriptedClient, Fa
     client = ScriptedClient(script)
     ui = FakeUI()
     executor = ToolExecutor(tmp_path, auto_approve=True)
-    agent = Agent(config=config, client=client, executor=executor, ui=ui)
+    from thcode.sessions import SessionStore
+
+    agent = Agent(
+        config=config,
+        client=client,
+        executor=executor,
+        ui=ui,
+        session_store=SessionStore(tmp_path / "sessions"),
+        autosave=False,
+    )
     return agent, client, ui
 
 

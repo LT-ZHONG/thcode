@@ -10,6 +10,7 @@ from .client import GatewayError, StreamResult, TokenHubClient
 from .config import Config
 from .context import assistant_message_with_tool_calls, shrink_tool_outputs, tool_message
 from .images import build_user_content
+from .sessions import SessionStore, new_session_id
 from .tools import ToolExecutor, openai_tools
 
 SYSTEM_PROMPT = """你是一个运行在用户终端里的编程助手 (thcode)。
@@ -89,10 +90,17 @@ class Agent:
     executor: ToolExecutor
     ui: Any
     messages: list[dict[str, Any]] = field(default_factory=list)
+    session_store: SessionStore | None = None
+    session_id: str | None = None
+    autosave: bool = True
 
     def __post_init__(self) -> None:
         if not self.messages:
             self.reset()
+        if self.session_store is None:
+            self.session_store = SessionStore()
+        if not self.session_id:
+            self.session_id = new_session_id()
 
     def reset(self) -> None:
         self.messages = [
@@ -103,6 +111,36 @@ class Agent:
                 ),
             }
         ]
+
+    def start_new_session(self) -> None:
+        """Reset context and begin a fresh session file (used by /clear)."""
+        self.reset()
+        self.session_id = new_session_id()
+
+    def save_session(self) -> None:
+        if self.session_store is None or not self.session_id:
+            return
+        self.session_store.save(
+            self.session_id, self.executor.workspace, self.config.model, self.messages
+        )
+
+    def load_session(self, session_id: str) -> None:
+        assert self.session_store is not None
+        meta, messages = self.session_store.load(session_id, self.executor.workspace)
+        if not messages:
+            raise ValueError(f"会话 {session_id} 没有可恢复的消息")
+        # Keep the fresh system prompt (skills/flags may have changed since).
+        self.messages = [self.messages[0]] + [m for m in messages if m.get("role") != "system"]
+        self.session_id = session_id
+        if meta.get("model"):
+            self.config.model = str(meta["model"])
+
+    def _autosave(self) -> None:
+        if self.autosave:
+            try:
+                self.save_session()
+            except OSError as exc:
+                self.ui.warn(f"会话保存失败：{exc}")
 
     def _tool_schemas(self) -> list[dict[str, Any]]:
         skills = getattr(self.executor, "skills", None)
@@ -144,6 +182,7 @@ class Agent:
             if not result.tool_calls:
                 final_text = result.content
                 self.messages.append({"role": "assistant", "content": final_text or ""})
+                self._autosave()
                 return final_text
 
             self.messages.append(assistant_message_with_tool_calls(result.content, result.tool_calls))
@@ -172,6 +211,7 @@ class Agent:
                 self.ui.end_stream()
                 final_text = result.content
                 self.messages.append({"role": "assistant", "content": final_text or ""})
+                self._autosave()
                 return final_text
 
             rounds += 1

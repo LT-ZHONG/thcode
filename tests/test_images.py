@@ -168,7 +168,16 @@ class DummyUI:
 def make_agent(tmp_path: Path, script) -> tuple[Agent, ScriptedClient]:
     client = ScriptedClient(script)
     config = Config(api_key="k", proxy_token="p")
-    agent = Agent(config=config, client=client, executor=ToolExecutor(tmp_path, auto_approve=True), ui=DummyUI())
+    from thcode.sessions import SessionStore
+
+    agent = Agent(
+        config=config,
+        client=client,
+        executor=ToolExecutor(tmp_path, auto_approve=True),
+        ui=DummyUI(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        autosave=False,
+    )
     return agent, client
 
 

@@ -17,6 +17,7 @@ thcode/
 │   ├── client.py            # TokenHub HTTP 客户端：SSE 解析、tool_calls 分片合并、重试与错误提示
 │   ├── agent.py             # Agent 工具调用循环、arguments 容错、最大轮次保护
 │   ├── skills.py            # 技能（skill）发现与 SKILL.md frontmatter 解析
+│   ├── sessions.py          # 会话持久化：JSONL 保存/加载/列表、图片资源外置
 │   ├── images.py            # 图片校验、base64 编码、OpenAI image_url 多模态块
 │   ├── context.py           # 历史消息中较早 tool 输出的自动截断
 │   ├── tools.py             # 内置工具：read_file/write_file/replace_in_file/search_files/run_shell、审批
@@ -82,9 +83,24 @@ thcode exec --auto-approve "把 README.md 里的 TODO 改成 DONE"
 
 # 网关连通性自检（推荐先跑这个）
 thcode doctor
+
+# 会话持久化
+thcode --continue                 # 恢复当前工作目录最近一次会话
+thcode --resume <SESSION_ID>      # 恢复指定会话
+thcode sessions                   # 列出当前工作目录的历史会话
+thcode --no-save exec "..."       # 不保存本次会话
 ```
 
-内置斜杠命令：`/help`、`/clear`、`/model <name>`、`/skills`、`/exit`（`/quit`）。
+内置斜杠命令：`/help`、`/clear`（开启新会话）、`/model <name>`、`/skills`、`/sessions`、`/resume [id]`、`/image <path>`、`/exit`（`/quit`）。
+
+### 会话持久化
+
+- 位置：`~/.thcode/sessions/<workspace-key>/<session-id>.jsonl`，按工作目录（绝对路径的哈希）隔离，不同项目互不干扰。
+- 格式：每行一条 JSON —— 首行 `_type: meta`（session_id、workspace、model、created_at、updated_at、title），其余行为完整聊天消息（含 `tool_calls`、`role: tool` 结果、多模态图片块）。写入采用临时文件 + 原子替换。
+- 自动保存：`run_turn` 每轮结束后自动保存；`/clear` 会开启新会话而不是覆盖旧记录。
+- 图片：多模态 `data:` URL 会外置为 `<session-id>.assets/<hash>.<ext>`，JSONL 保持小巧可读；恢复时自动重新内联，文件缺失则替换为文字提示。
+- 恢复：`--continue` 恢复最近一次，`--resume <id>` 恢复指定会话；REPL 内 `/sessions` 列历史、`/resume [id]` 恢复。恢复时保留当前系统提示（技能可能已变化），并按会话记录的模型恢复。
+- `--no-save` 关闭自动保存（测试脚本/一次性任务适用）。
 
 ### 技能（skills）
 

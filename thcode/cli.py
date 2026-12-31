@@ -10,6 +10,7 @@ from . import __version__
 from .agent import Agent, SYSTEM_PROMPT
 from .client import GatewayError, TokenHubClient
 from .config import Config, DEFAULT_CONFIG_PATH, load_config
+from .sessions import SessionStore
 from .skills import SkillRegistry
 from .tools import ToolExecutor
 from .ui import UI
@@ -17,9 +18,11 @@ from .ui import UI
 HELP_TEXT = """\
 可用命令：
   /help            显示帮助
-  /clear           清空会话上下文
+  /clear           开启新会话（清空上下文）
   /model [name]    查看或切换模型（例：/model openai/gpt-6.2-sol）
   /skills          列出可用技能（skill）
+  /sessions        列出当前工作目录的历史会话
+  /resume [id]     恢复指定会话（不带 id 则恢复最近一次）
   /image <path>    为下一条消息附加图片（可多次使用；清除用 /image clear）
   /exit, /quit     退出（也可 Ctrl-D）
 
@@ -46,11 +49,27 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="随本次任务附带一张图片（可重复；PNG/JPEG/GIF/WEBP/BMP）",
     )
+    parser.add_argument(
+        "--continue", dest="continue_session", action="store_true",
+        help="恢复当前工作目录最近一次会话",
+    )
+    parser.add_argument(
+        "--resume", metavar="SESSION_ID",
+        help="恢复指定会话（可用 /sessions 或 thcode sessions 查看列表）",
+    )
+    parser.add_argument("--no-save", action="store_true", help="不保存本次会话到磁盘")
 
     sub = parser.add_subparsers(dest="command")
     exec_p = sub.add_parser("exec", help="非交互执行单个任务")
     exec_p.add_argument("task", help="任务描述")
+    exec_p.add_argument(
+        "--image",
+        action="append",
+        metavar="PATH",
+        help="随本次任务附带一张图片（可重复；PNG/JPEG/GIF/WEBP/BMP）",
+    )
     sub.add_parser("doctor", help="检查配置并测试网关连通性")
+    sub.add_parser("sessions", help="列出当前工作目录的历史会话")
     return parser
 
 
@@ -81,7 +100,15 @@ def _require_credentials(config: Config, ui: UI) -> bool:
     return True
 
 
-def _make_agent(config: Config, workspace: Path, ui: UI, approve_fn) -> Agent:
+def _make_agent(
+    config: Config,
+    workspace: Path,
+    ui: UI,
+    approve_fn,
+    *,
+    autosave: bool = True,
+    session_store: SessionStore | None = None,
+) -> Agent:
     client = TokenHubClient(
         base_url=config.base_url,
         api_key=config.api_key,
@@ -97,7 +124,14 @@ def _make_agent(config: Config, workspace: Path, ui: UI, approve_fn) -> Agent:
         max_output_chars=config.max_tool_output_chars,
         skills=skills,
     )
-    return Agent(config=config, client=client, executor=executor, ui=ui)
+    return Agent(
+        config=config,
+        client=client,
+        executor=executor,
+        ui=ui,
+        session_store=session_store or SessionStore(),
+        autosave=autosave,
+    )
 
 
 def _approve_prompt(ui: UI):
@@ -156,8 +190,8 @@ def _handle_slash(line: str, agent: Agent, ui: UI, pending_images: list[str] | N
     if command == "/help":
         ui.print(HELP_TEXT.rstrip())
     elif command == "/clear":
-        agent.reset()
-        ui.info("会话上下文已清空。")
+        agent.start_new_session()
+        ui.info("会话上下文已清空，并开启新会话。")
     elif command == "/model":
         if rest:
             agent.set_model(rest)
@@ -166,6 +200,10 @@ def _handle_slash(line: str, agent: Agent, ui: UI, pending_images: list[str] | N
             ui.info(f"当前模型：{agent.config.model}")
     elif command == "/skills":
         _list_skills(agent, ui)
+    elif command == "/sessions":
+        _list_sessions(agent, ui)
+    elif command == "/resume":
+        _resume_session(agent, ui, rest)
     elif command == "/image":
         if pending_images is None:
             ui.warn("/image 仅在交互模式下可用。")
@@ -208,10 +246,66 @@ def _list_skills(agent: Agent, ui: UI) -> None:
         ui.warn(f"技能加载失败：{error}")
 
 
-def run_repl(config: Config, workspace: Path, ui: UI) -> int:
-    agent = _make_agent(config, workspace, ui, _approve_prompt(ui))
+def _list_sessions(agent: Agent, ui: UI) -> None:
+    store = agent.session_store or SessionStore()
+    infos = store.list_sessions(agent.executor.workspace)
+    if not infos:
+        ui.info("当前工作目录还没有历史会话。")
+        return
+    ui.print(f"历史会话（{len(infos)}）：")
+    for info in infos:
+        marker = " *" if info.session_id == agent.session_id else ""
+        ui.print(f"  {info.display()}{marker}")
+
+
+def _resume_session(agent: Agent, ui: UI, session_id: str) -> None:
+    store = agent.session_store or SessionStore()
+    target = session_id.strip()
+    if not target:
+        latest = store.latest(agent.executor.workspace)
+        if latest is None:
+            ui.info("当前工作目录还没有可恢复的历史会话。")
+            return
+        target = latest.session_id
+    try:
+        agent.load_session(target)
+    except (FileNotFoundError, ValueError) as exc:
+        ui.error(str(exc))
+        return
+    ui.info(f"已恢复会话 {agent.session_id}（{len(agent.messages) - 1} 条消息，模型 {agent.config.model}）")
+
+
+def _restore_initial_session(agent: Agent, args_cli: argparse.Namespace, ui: UI) -> None:
+    store = agent.session_store or SessionStore()
+    try:
+        if args_cli.resume:
+            agent.load_session(args_cli.resume.strip())
+            ui.info(f"已恢复会话 {agent.session_id}（{len(agent.messages) - 1} 条消息）")
+        elif args_cli.continue_session:
+            latest = store.latest(agent.executor.workspace)
+            if latest is None:
+                ui.info("没有可继续的历史会话，已开始新会话。")
+            else:
+                agent.load_session(latest.session_id)
+                ui.info(f"已继续会话 {agent.session_id}（{len(agent.messages) - 1} 条消息）")
+    except (FileNotFoundError, ValueError) as exc:
+        ui.error(str(exc))
+
+
+def run_repl(config: Config, workspace: Path, ui: UI, args: argparse.Namespace | None = None) -> int:
+    agent = _make_agent(
+        config,
+        workspace,
+        ui,
+        _approve_prompt(ui),
+        autosave=not (args and args.no_save),
+    )
+    if args is not None:
+        _restore_initial_session(agent, args, ui)
     session = _make_session() if sys.stdin.isatty() else None
     ui.info(f"thcode {__version__} · 模型 {config.model} · 工作目录 {workspace}")
+    if args is not None and args.no_save:
+        ui.warn("已开启 --no-save：本次会话不会保存到磁盘。")
     if config.auto_approve:
         ui.warn("已开启 --auto-approve：写文件与执行命令将不再询问。")
     ui.info("输入 /help 查看命令，/exit 退出。")
@@ -257,8 +351,23 @@ def run_repl(config: Config, workspace: Path, ui: UI) -> int:
 
 
 # --------------------------------------------------------------------- exec
-def run_exec(config: Config, workspace: Path, ui: UI, task: str, images: list[str] | None = None) -> int:
-    agent = _make_agent(config, workspace, ui, _approve_prompt(ui))
+def run_exec(
+    config: Config,
+    workspace: Path,
+    ui: UI,
+    task: str,
+    images: list[str] | None = None,
+    args: argparse.Namespace | None = None,
+) -> int:
+    agent = _make_agent(
+        config,
+        workspace,
+        ui,
+        _approve_prompt(ui),
+        autosave=not (args and args.no_save),
+    )
+    if args is not None:
+        _restore_initial_session(agent, args, ui)
     try:
         text = agent.run_turn(task, images=images)
     except GatewayError as exc:
@@ -267,6 +376,18 @@ def run_exec(config: Config, workspace: Path, ui: UI, task: str, images: list[st
     ui.print()
     if text:
         ui.assistant_message(text)
+    return 0
+
+
+def run_sessions(config: Config, workspace: Path, ui: UI) -> int:
+    store = SessionStore()
+    infos = store.list_sessions(workspace)
+    if not infos:
+        ui.info("当前工作目录还没有历史会话。")
+        return 0
+    ui.print(f"历史会话（{len(infos)}）：")
+    for info in infos:
+        ui.print(f"  {info.display()}")
     return 0
 
 
@@ -310,11 +431,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "doctor":
         return run_doctor(config, ui)
+    if args.command == "sessions":
+        return run_sessions(config, workspace, ui)
     if not _require_credentials(config, ui):
         return 1
     if args.command == "exec":
-        return run_exec(config, workspace, ui, args.task, images=args.image)
-    return run_repl(config, workspace, ui)
+        return run_exec(config, workspace, ui, args.task, images=args.image, args=args)
+    return run_repl(config, workspace, ui, args=args)
 
 
 if __name__ == "__main__":

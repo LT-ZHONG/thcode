@@ -228,6 +228,8 @@ def test_agent_exposes_use_skill_and_injects_catalog(tmp_path: Path):
         def __getattr__(self, name):
             return lambda *a, **k: None
 
+    from thcode.sessions import SessionStore
+
     config = Config(api_key="k", proxy_token="p")
     client = DummyClient()
     agent = Agent(
@@ -235,6 +237,8 @@ def test_agent_exposes_use_skill_and_injects_catalog(tmp_path: Path):
         client=client,
         executor=ToolExecutor(workspace, skills=registry),
         ui=DummyUI(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        autosave=False,
     )
 
     system = agent.messages[0]["content"]
