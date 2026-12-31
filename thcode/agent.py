@@ -27,6 +27,7 @@ SYSTEM_PROMPT = """你是一个运行在用户终端里的编程助手 (thcode)�
 2. 路径一律相对于工作目录，不要使用绝对路径或 ../ 越界访问。
 3. 工具调用参数必须是合法 JSON。若工具返回 ERROR，请阅读错误信息并修正后重试。
 4. 回答使用简洁的中文，代码和命令保持原样。完成任务后简述你做了什么。
+{skills_section}
 """
 
 
@@ -63,6 +64,23 @@ def parse_tool_arguments(raw: str) -> tuple[dict[str, Any], str | None]:
     return parsed, None
 
 
+SKILLS_SECTION = """
+可用技能（skill）：
+{skills_catalog}
+
+当任务与某个技能匹配时，先调用 use_skill(name="技能名") 读取完整说明再按步骤执行；
+不要凭名字臆测技能内容。
+"""
+
+
+def build_system_prompt(workspace: Any, skills: Any = None) -> str:
+    catalog = ""
+    if skills:
+        catalog = skills.catalog_text()
+    section = SKILLS_SECTION.format(skills_catalog=catalog) if catalog else ""
+    return SYSTEM_PROMPT.format(workspace=workspace, skills_section=section)
+
+
 @dataclass
 class Agent:
     config: Config
@@ -79,9 +97,15 @@ class Agent:
         self.messages = [
             {
                 "role": "system",
-                "content": SYSTEM_PROMPT.format(workspace=self.executor.workspace),
+                "content": build_system_prompt(
+                    self.executor.workspace, getattr(self.executor, "skills", None)
+                ),
             }
         ]
+
+    def _tool_schemas(self) -> list[dict[str, Any]]:
+        skills = getattr(self.executor, "skills", None)
+        return openai_tools(include_use_skill=bool(skills))
 
     def set_model(self, model: str) -> None:
         self.config.model = model
@@ -89,7 +113,7 @@ class Agent:
     def run_turn(self, user_input: str) -> str:
         """Run one user turn, including any tool-calling loop. Returns final text."""
         self.messages.append({"role": "user", "content": user_input})
-        tools = openai_tools()
+        tools = self._tool_schemas()
         rounds = 0
         final_text = ""
 
@@ -178,6 +202,8 @@ class Agent:
 
 
 def _args_summary(name: str, args: dict[str, Any]) -> str:
+    if name == "use_skill":
+        return str(args.get("name", ""))
     if name in ("read_file", "write_file", "replace_in_file", "search_files") and "path" in args:
         return f"{args.get('path')}"
     if name == "search_files":
@@ -199,4 +225,4 @@ def _args_detail(name: str, args: dict[str, Any]) -> str:
     return ""
 
 
-__all__ = ["Agent", "GatewayError", "parse_tool_arguments", "SYSTEM_PROMPT"]
+__all__ = ["Agent", "GatewayError", "parse_tool_arguments", "SYSTEM_PROMPT", "build_system_prompt"]

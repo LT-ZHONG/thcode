@@ -16,6 +16,7 @@ thcode/
 │   ├── config.py            # 配置加载：环境变量 > ~/.thcode/config.toml > 默认值
 │   ├── client.py            # TokenHub HTTP 客户端：SSE 解析、tool_calls 分片合并、重试与错误提示
 │   ├── agent.py             # Agent 工具调用循环、arguments 容错、最大轮次保护
+│   ├── skills.py            # 技能（skill）发现与 SKILL.md frontmatter 解析
 │   ├── context.py           # 历史消息中较早 tool 输出的自动截断
 │   ├── tools.py             # 内置工具：read_file/write_file/replace_in_file/search_files/run_shell、审批
 │   ├── security.py          # workspace 路径边界校验（含符号链接逃逸）
@@ -82,7 +83,39 @@ thcode exec --auto-approve "把 README.md 里的 TODO 改成 DONE"
 thcode doctor
 ```
 
-内置斜杠命令：`/help`、`/clear`、`/model <name>`、`/exit`（`/quit`）。
+内置斜杠命令：`/help`、`/clear`、`/model <name>`、`/skills`、`/exit`（`/quit`）。
+
+### 技能（skills）
+
+技能是一份可复用的操作手册（Markdown + frontmatter），模型按需加载，不占用常驻上下文。
+
+**存放位置**（同名时项目级优先于用户级）：
+
+1. `<工作目录>/.thcode/skills/<目录>/SKILL.md`
+2. `~/.thcode/skills/<目录>/SKILL.md`
+
+**`SKILL.md` 格式**：
+
+```markdown
+---
+name: commit-msg
+description: 按 Conventional Commits 规范生成 Git 提交信息
+---
+# 提交信息生成流程
+
+1. 运行 `git diff --staged --stat` 查看改动。
+2. 按 `<type>(<scope>): <subject>` 格式生成标题。
+...
+```
+
+- `name` 缺省时使用目录名；`description` 会进入系统提示的技能目录。
+- 技能目录下可放 `scripts/`、`references/` 等附带文件，模型可以 `read_file` 只读访问（这些文件不影响 workspace 路径边界；写入仍被拦截）。
+
+**工作方式**：
+
+- 启动时（及各轮对话请求前）把技能目录（名称 + 描述 + 来源）注入系统提示；
+- 存在可用技能时，向模型额外提供 `use_skill(name)` 工具，调用后返回技能完整正文；
+- `/skills` 列出当前已加载的技能及来源；修改技能文件后重启会话即可生效。
 
 ### 工具与审批
 
@@ -93,6 +126,7 @@ thcode doctor
 | `replace_in_file` | 精确替换唯一匹配的文本 | 需确认 |
 | `search_files` | 优先 `rg`，否则 Python 搜索，自动忽略 `.git`/`node_modules`/`__pycache__` 等 | 自动执行 |
 | `run_shell` | 在工作目录执行 shell，超长输出头尾截断 | 需确认 |
+| `use_skill` | 加载指定技能的完整说明（仅当存在可用技能时提供） | 自动执行 |
 
 审批提示：`[y] 执行 / [n] 拒绝 / [a] 本会话自动放行该工具`。
 只对 `write_file`、`replace_in_file`、`run_shell` 生效；非交互环境（如 `exec` 且 stdin 非 TTY）默认拒绝，除非加 `--auto-approve`。

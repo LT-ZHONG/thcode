@@ -10,6 +10,7 @@ from . import __version__
 from .agent import Agent, SYSTEM_PROMPT
 from .client import GatewayError, TokenHubClient
 from .config import Config, DEFAULT_CONFIG_PATH, load_config
+from .skills import SkillRegistry
 from .tools import ToolExecutor
 from .ui import UI
 
@@ -18,6 +19,7 @@ HELP_TEXT = """\
   /help            显示帮助
   /clear           清空会话上下文
   /model [name]    查看或切换模型（例：/model openai/gpt-6.2-sol）
+  /skills          列出可用技能（skill）
   /exit, /quit     退出（也可 Ctrl-D）
 
 输入多行：Alt+Enter 换行，Enter 提交；行尾输入 \\ 再回车也可换行。
@@ -79,12 +81,14 @@ def _make_agent(config: Config, workspace: Path, ui: UI, approve_fn) -> Agent:
         proxy_token=config.proxy_token,
         timeout=config.request_timeout,
     )
+    skills = SkillRegistry.default(workspace)
     executor = ToolExecutor(
         workspace,
         auto_approve=config.auto_approve,
         approve_fn=approve_fn,
         max_read_lines=config.max_read_lines,
         max_output_chars=config.max_tool_output_chars,
+        skills=skills,
     )
     return Agent(config=config, client=client, executor=executor, ui=ui)
 
@@ -153,9 +157,27 @@ def _handle_slash(line: str, agent: Agent, ui: UI) -> bool:
             ui.info(f"模型已切换为 {rest}")
         else:
             ui.info(f"当前模型：{agent.config.model}")
+    elif command == "/skills":
+        _list_skills(agent, ui)
     else:
         ui.warn(f"未知命令：{command}，输入 /help 查看可用命令。")
     return True
+
+
+def _list_skills(agent: Agent, ui: UI) -> None:
+    skills = getattr(agent.executor, "skills", None)
+    if not skills:
+        ui.info("当前没有可用技能。")
+        ui.info("在 ~/.thcode/skills/<名称>/SKILL.md 或 .thcode/skills/<名称>/SKILL.md 下创建即可。")
+        return
+    ui.print(f"可用技能（{len(skills)}）：")
+    for skill in skills.skills.values():
+        line = f"  {skill.name} [{skill.source}]"
+        if skill.description:
+            line += f" — {skill.description}"
+        ui.print(line)
+    for error in skills.load_errors:
+        ui.warn(f"技能加载失败：{error}")
 
 
 def run_repl(config: Config, workspace: Path, ui: UI) -> int:

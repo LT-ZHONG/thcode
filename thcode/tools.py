@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from .diff import diff_summary
 from .security import PathEscapeError, display_path, resolve_in_workspace
+from .skills import SkillRegistry
 
 IGNORED_DIRS = {
     ".git",
@@ -41,8 +42,8 @@ class ToolSpec:
     parameters: dict[str, Any]
 
 
-def _tool_specs() -> list[ToolSpec]:
-    return [
+def _tool_specs(include_use_skill: bool = False) -> list[ToolSpec]:
+    specs = [
         ToolSpec(
             name="read_file",
             description=(
@@ -122,9 +123,28 @@ def _tool_specs() -> list[ToolSpec]:
             },
         ),
     ]
+    if include_use_skill:
+        specs.append(
+            ToolSpec(
+                name="use_skill",
+                description=(
+                    "Load the full instructions of a skill (a reusable playbook such as "
+                    "'release-notes' or 'code-review'). Call it before following that skill; "
+                    "the returned text tells you the steps to perform."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Skill name from the catalog."},
+                    },
+                    "required": ["name"],
+                },
+            )
+        )
+    return specs
 
 
-def openai_tools() -> list[dict[str, Any]]:
+def openai_tools(include_use_skill: bool = False) -> list[dict[str, Any]]:
     return [
         {
             "type": "function",
@@ -134,7 +154,7 @@ def openai_tools() -> list[dict[str, Any]]:
                 "parameters": spec.parameters,
             },
         }
-        for spec in _tool_specs()
+        for spec in _tool_specs(include_use_skill)
     ]
 
 
@@ -174,12 +194,14 @@ class ToolExecutor:
         approve_fn: Callable[[str, str], str] | None = None,
         max_read_lines: int = 2000,
         max_output_chars: int = 30000,
+        skills: SkillRegistry | None = None,
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.auto_approve = auto_approve
         self.approve_fn = approve_fn
         self.max_read_lines = max_read_lines
         self.max_output_chars = max_output_chars
+        self.skills = skills if skills is not None else SkillRegistry()
         self.session_approved: set[str] = set()
 
     # ------------------------------------------------------------ approval
@@ -212,6 +234,10 @@ class ToolExecutor:
             "search_files": self._search_files,
             "run_shell": self._run_shell,
         }
+        if self.skills:
+            handlers["use_skill"] = self._use_skill
+        else:
+            handlers.pop("use_skill", None)
         handler = handlers.get(name)
         if handler is None:
             return ToolResult(False, f"ERROR: 未知工具 {name!r}。可用工具：{', '.join(handlers)}")
@@ -224,14 +250,17 @@ class ToolExecutor:
         except Exception as exc:  # keep the agent loop alive
             return ToolResult(False, f"ERROR: 工具执行异常：{type(exc).__name__}: {exc}")
 
-    def _resolve(self, path: Any) -> Path:
+    def _resolve(self, path: Any, extra_roots: tuple[Path, ...] = ()) -> Path:
         if not isinstance(path, str) or not path.strip():
             raise ToolError("缺少有效的 path 参数")
-        return resolve_in_workspace(path, self.workspace)
+        return resolve_in_workspace(path, self.workspace, extra_roots=extra_roots)
+
+    def _skill_roots(self) -> tuple[Path, ...]:
+        return tuple(skill.root for skill in self.skills.skills.values())
 
     # --------------------------------------------------------------- tools
     def _read_file(self, args: dict[str, Any]) -> ToolResult:
-        path = self._resolve(args.get("path"))
+        path = self._resolve(args.get("path"), extra_roots=self._skill_roots())
         if not path.exists():
             raise ToolError(f"文件不存在：{display_path(path, self.workspace)}")
         if path.is_dir():
@@ -415,3 +444,22 @@ class ToolExecutor:
         ok = proc.returncode == 0
         summary = f"exit_code={proc.returncode}"
         return ToolResult(ok, body, summary)
+
+    def _use_skill(self, args: dict[str, Any]) -> ToolResult:
+        name = args.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ToolError("缺少非空的 name 参数")
+        skill = self.skills.get(name)
+        if skill is None:
+            available = "、".join(self.skills.names()) or "（当前没有可用技能）"
+            raise ToolError(f"未找到技能 {name!r}。可用技能：{available}")
+        header = (
+            f"技能：{skill.name}\n"
+            f"描述：{skill.description or '(无)'}\n"
+            f"来源：{skill.source}\n"
+            f"技能目录：{skill.root}\n"
+            "（该技能若有 scripts/、references/ 等附带文件，可直接用 read_file 读取该目录下的文件，"
+            "或用 run_shell 运行其中的脚本）\n\n"
+        )
+        body = truncate_head_tail(skill.body, self.max_output_chars)
+        return ToolResult(True, header + body, f"已加载技能 {skill.name}")

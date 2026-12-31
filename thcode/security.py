@@ -10,24 +10,33 @@ class PathEscapeError(ValueError):
     """Raised when a path resolves outside the workspace."""
 
 
-def resolve_in_workspace(path: str | os.PathLike[str], workspace: Path | str) -> Path:
+def resolve_in_workspace(
+    path: str | os.PathLike[str],
+    workspace: Path | str,
+    extra_roots: tuple[Path | str, ...] = (),
+) -> Path:
     """Resolve ``path`` relative to ``workspace`` and ensure it stays inside.
 
     Symlinks are resolved on both sides so that a link pointing outside the
-    workspace cannot be used to escape it.
+    workspace cannot be used to escape it. ``extra_roots`` are additional
+    directories that may be read (e.g. skill directories); they are matched by
+    absolute path as well as relative to ``workspace``.
     """
     root = Path(workspace).expanduser().resolve()
     candidate = Path(path).expanduser()
     if not candidate.is_absolute():
         candidate = root / candidate
     resolved = candidate.resolve(strict=False)
-    try:
-        resolved.relative_to(root)
-    except ValueError:
-        raise PathEscapeError(
-            f"路径越界：{path!r} 不在工作目录 {root} 内（解析为 {resolved}）"
-        ) from None
-    return resolved
+    allowed = [root] + [Path(r).expanduser().resolve() for r in extra_roots]
+    for allowed_root in allowed:
+        try:
+            resolved.relative_to(allowed_root)
+            return resolved
+        except ValueError:
+            continue
+    raise PathEscapeError(
+        f"路径越界：{path!r} 不在工作目录 {root} 内（解析为 {resolved}）"
+    )
 
 
 def is_within(path: str | os.PathLike[str], workspace: Path | str) -> bool:
