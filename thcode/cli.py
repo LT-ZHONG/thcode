@@ -336,12 +336,9 @@ def run_repl(config: Config, workspace: Path, ui: UI, args: argparse.Namespace |
             pending_images.clear()
         except GatewayError as exc:
             ui.error(str(exc))
-            # Drop the unanswered user turn so history stays valid.
-            if agent.messages and agent.messages[-1].get("role") == "user":
-                agent.messages.pop()
             continue
         except KeyboardInterrupt:
-            ui.warn("已中断当前请求。")
+            ui.warn("已中断当前请求，回到提示符。")
             continue
         ui.print()
         if text:
@@ -373,6 +370,9 @@ def run_exec(
     except GatewayError as exc:
         ui.error(str(exc))
         return 1
+    except KeyboardInterrupt:
+        ui.error("已中断（Ctrl-C）。")
+        return 130
     ui.print()
     if text:
         ui.assistant_message(text)

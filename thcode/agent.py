@@ -172,10 +172,28 @@ class Agent:
             extra_roots=self.executor._skill_roots() if hasattr(self.executor, "_skill_roots") else (),
         )
         self.messages.append({"role": "user", "content": content})
+        checkpoint = len(self.messages) - 1
         tools = self._tool_schemas()
         rounds = 0
         final_text = ""
         self.turn_usage = Usage()
+
+        try:
+            return self._run_loop(tools)
+        except BaseException:
+            # Roll back any partial turn (unanswered user message, dangling
+            # tool_calls without matching tool results, trailing tool output)
+            # so the history stays valid for the next request.
+            del self.messages[checkpoint:]
+            try:
+                self._autosave()
+            except Exception:
+                pass
+            raise
+
+    def _run_loop(self, tools: list[dict[str, Any]]) -> str:
+        rounds = 0
+        final_text = ""
 
         while True:
             self.messages = shrink_tool_outputs(
@@ -184,15 +202,17 @@ class Agent:
                 keep_recent=self.config.keep_recent_tool_results,
             )
             self.ui.begin_stream()
-            result = self.client.stream_chat(
-                model=self.config.model,
-                messages=self.messages,
-                tools=tools,
-                on_text=self.ui.stream_text,
-                on_warning=self.ui.warn,
-                on_retry=self.ui.warn,
-            )
-            self.ui.end_stream()
+            try:
+                result = self.client.stream_chat(
+                    model=self.config.model,
+                    messages=self.messages,
+                    tools=tools,
+                    on_text=self.ui.stream_text,
+                    on_warning=self.ui.warn,
+                    on_retry=self.ui.warn,
+                )
+            finally:
+                self.ui.end_stream()
             self._record_usage(result)
 
             if not result.tool_calls:
@@ -217,15 +237,17 @@ class Agent:
                     )
                 # Give the model one final chance to wrap up without tools.
                 self.ui.begin_stream()
-                result = self.client.stream_chat(
-                    model=self.config.model,
-                    messages=self.messages,
-                    tools=None,
-                    on_text=self.ui.stream_text,
-                    on_warning=self.ui.warn,
-                    on_retry=self.ui.warn,
-                )
-                self.ui.end_stream()
+                try:
+                    result = self.client.stream_chat(
+                        model=self.config.model,
+                        messages=self.messages,
+                        tools=None,
+                        on_text=self.ui.stream_text,
+                        on_warning=self.ui.warn,
+                        on_retry=self.ui.warn,
+                    )
+                finally:
+                    self.ui.end_stream()
                 self._record_usage(result)
                 final_text = result.content
                 self.messages.append({"role": "assistant", "content": final_text or ""})

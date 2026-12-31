@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -439,31 +440,85 @@ class ToolExecutor:
         timeout = max(1.0, min(timeout, 600.0))
         if not self._decide("run_shell", f"$ {cmd}\n(cwd: {self.workspace}, timeout: {timeout:g}s)"):
             return ToolResult(False, "用户拒绝了该 shell 命令。", "已拒绝")
+
+        # Start the command in its own process group so that Ctrl-C in the
+        # terminal does not kill thcode itself; we forward the interrupt to the
+        # whole group instead, then return a normal "interrupted" tool result.
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            cwd=self.workspace,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
         try:
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=self.workspace,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as exc:
-            out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._terminate_process_group(proc)
+            stdout, stderr = self._collect_after_kill(proc)
             body = (
-                f"命令超时（{timeout:g}s），已被终止。\nstdout:\n{truncate_head_tail(out, self.max_output_chars)}\n"
-                f"stderr:\n{truncate_head_tail(err, self.max_output_chars)}"
+                f"命令超时（{timeout:g}s），已被终止。\nstdout:\n"
+                f"{truncate_head_tail(stdout, self.max_output_chars)}\n"
+                f"stderr:\n{truncate_head_tail(stderr, self.max_output_chars)}"
             )
             return ToolResult(False, body, f"超时 ({timeout:g}s)")
+        except KeyboardInterrupt:
+            self._terminate_process_group(proc)
+            stdout, stderr = self._collect_after_kill(proc)
+            body = (
+                f"命令被用户中断（Ctrl-C），子进程已被终止。\nstdout:\n"
+                f"{truncate_head_tail(stdout, self.max_output_chars)}\n"
+                f"stderr:\n{truncate_head_tail(stderr, self.max_output_chars)}"
+            )
+            return ToolResult(False, body, "被用户中断")
+
         body = (
             f"exit_code: {proc.returncode}\n"
-            f"stdout:\n{truncate_head_tail(proc.stdout, self.max_output_chars)}\n"
-            f"stderr:\n{truncate_head_tail(proc.stderr, self.max_output_chars)}"
+            f"stdout:\n{truncate_head_tail(stdout, self.max_output_chars)}\n"
+            f"stderr:\n{truncate_head_tail(stderr, self.max_output_chars)}"
         )
         ok = proc.returncode == 0
         summary = f"exit_code={proc.returncode}"
         return ToolResult(ok, body, summary)
+
+    @staticmethod
+    def _terminate_process_group(proc: subprocess.Popen) -> None:
+        """SIGTERM then SIGKILL the child's whole process group."""
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+
+    @staticmethod
+    def _collect_after_kill(proc: subprocess.Popen) -> tuple[str, str]:
+        try:
+            stdout, stderr = proc.communicate(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            stdout, stderr = "", ""
+        return stdout or "", stderr or ""
 
     def _use_skill(self, args: dict[str, Any]) -> ToolResult:
         name = args.get("name")
