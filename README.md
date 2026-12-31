@@ -17,6 +17,7 @@ thcode/
 │   ├── client.py            # TokenHub HTTP 客户端：SSE 解析、tool_calls 分片合并、重试与错误提示
 │   ├── agent.py             # Agent 工具调用循环、arguments 容错、最大轮次保护
 │   ├── skills.py            # 技能（skill）发现与 SKILL.md frontmatter 解析
+│   ├── images.py            # 图片校验、base64 编码、OpenAI image_url 多模态块
 │   ├── context.py           # 历史消息中较早 tool 输出的自动截断
 │   ├── tools.py             # 内置工具：read_file/write_file/replace_in_file/search_files/run_shell、审批
 │   ├── security.py          # workspace 路径边界校验（含符号链接逃逸）
@@ -117,6 +118,21 @@ description: 按 Conventional Commits 规范生成 Git 提交信息
 - 存在可用技能时，向模型额外提供 `use_skill(name)` 工具，调用后返回技能完整正文；
 - `/skills` 列出当前已加载的技能及来源；修改技能文件后重启会话即可生效。
 
+### 图片（多模态输入）
+
+支持两条看图路径（需要所选模型支持视觉输入，如 `openai/gpt-6.2-sol`）：
+
+1. **命令行传图**：`--image` 把本地图片以 `image_url` data URL 形式随用户消息发送。
+   ```bash
+   thcode exec --image shot.png "这张图里的报错是什么原因？"
+   thcode exec --image before.png --image after.png "对比两张图找出变化"
+   ```
+   REPL 中可用 `/image <path>` 预先附加（可多次），下一条消息一并发送，`/image clear` 清除待发图片。
+2. **工具读图**：模型自身可以调用 `view_image(path)` 读取 workspace 内的图片（PNG/JPEG/GIF/WEBP/BMP，单张 ≤ 10 MB），
+   图片随该条 `role: tool` 消息以 OpenAI 多模态 content 块回传给模型。
+
+安全约束：两条路径都校验图片必须位于当前工作目录内（解析符号链接），越界、非图片格式、空文件或超限都会返回明确错误。
+
 ### 工具与审批
 
 | 工具 | 说明 | 默认审批 |
@@ -127,6 +143,7 @@ description: 按 Conventional Commits 规范生成 Git 提交信息
 | `search_files` | 优先 `rg`，否则 Python 搜索，自动忽略 `.git`/`node_modules`/`__pycache__` 等 | 自动执行 |
 | `run_shell` | 在工作目录执行 shell，超长输出头尾截断 | 需确认 |
 | `use_skill` | 加载指定技能的完整说明（仅当存在可用技能时提供） | 自动执行 |
+| `view_image` | 读取 workspace 内的图片并以多模态块返回给模型 | 自动执行 |
 
 审批提示：`[y] 执行 / [n] 拒绝 / [a] 本会话自动放行该工具`。
 只对 `write_file`、`replace_in_file`、`run_shell` 生效；非交互环境（如 `exec` 且 stdin 非 TTY）默认拒绝，除非加 `--auto-approve`。

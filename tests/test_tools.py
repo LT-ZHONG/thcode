@@ -244,7 +244,14 @@ def test_tools_schema_is_openai_format():
 
     specs = openai_tools()
     names = {s["function"]["name"] for s in specs}
-    assert names == {"read_file", "write_file", "replace_in_file", "search_files", "run_shell"}
+    assert names == {
+        "read_file",
+        "write_file",
+        "replace_in_file",
+        "search_files",
+        "run_shell",
+        "view_image",
+    }
     for spec in specs:
         assert spec["type"] == "function"
         assert spec["function"]["parameters"]["type"] == "object"

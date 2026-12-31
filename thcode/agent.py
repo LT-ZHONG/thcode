@@ -9,6 +9,7 @@ from typing import Any, Callable
 from .client import GatewayError, StreamResult, TokenHubClient
 from .config import Config
 from .context import assistant_message_with_tool_calls, shrink_tool_outputs, tool_message
+from .images import build_user_content
 from .tools import ToolExecutor, openai_tools
 
 SYSTEM_PROMPT = """你是一个运行在用户终端里的编程助手 (thcode)。
@@ -110,9 +111,15 @@ class Agent:
     def set_model(self, model: str) -> None:
         self.config.model = model
 
-    def run_turn(self, user_input: str) -> str:
+    def run_turn(self, user_input: str, images: list[str] | None = None) -> str:
         """Run one user turn, including any tool-calling loop. Returns final text."""
-        self.messages.append({"role": "user", "content": user_input})
+        content = build_user_content(
+            user_input,
+            images,
+            workspace=self.executor.workspace,
+            extra_roots=self.executor._skill_roots() if hasattr(self.executor, "_skill_roots") else (),
+        )
+        self.messages.append({"role": "user", "content": content})
         tools = self._tool_schemas()
         rounds = 0
         final_text = ""
@@ -196,9 +203,15 @@ class Agent:
                 self.ui.info(detail)
             outcome = self.executor.execute(name, args)
             self.ui.tool_result(outcome.ok, outcome.summary)
-            self.messages.append(
-                tool_message(call_id, outcome.content if outcome.ok else outcome.content)
-            )
+            if outcome.images:
+                # Tool results with images use multimodal content blocks.
+                blocks: list[dict[str, Any]] = [{"type": "text", "text": outcome.content}]
+                blocks.extend(outcome.images)
+                self.messages.append(
+                    {"role": "tool", "tool_call_id": call_id, "content": blocks}
+                )
+            else:
+                self.messages.append(tool_message(call_id, outcome.content))
 
 
 def _args_summary(name: str, args: dict[str, Any]) -> str:

@@ -8,11 +8,23 @@ from typing import Any
 TRUNCATION_MARKER = "[thcode: 较早的工具输出已截断]"
 
 
-def _tool_content_len(message: dict[str, Any]) -> int:
-    content = message.get("content")
+def _content_chars(content: Any) -> int:
     if isinstance(content, str):
         return len(content)
+    if isinstance(content, list):
+        total = 0
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "text":
+                    total += len(block.get("text") or "")
+                elif block.get("type") == "image_url":
+                    total += len(str((block.get("image_url") or {}).get("url") or ""))
+        return total
     return 0
+
+
+def _tool_content_len(message: dict[str, Any]) -> int:
+    return _content_chars(message.get("content"))
 
 
 def shrink_tool_outputs(
@@ -41,6 +53,23 @@ def shrink_tool_outputs(
             continue
         message = dict(result[idx])
         content = message.get("content")
+        if isinstance(content, list):
+            # Image-bearing tool results: replace image blocks with a short note.
+            image_count = sum(
+                1 for b in content if isinstance(b, dict) and b.get("type") == "image_url"
+            )
+            text = " ".join(
+                (b.get("text") or "")
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "text"
+            )
+            message["content"] = (
+                f"{text[:800]}\n... {TRUNCATION_MARKER} (移除 {image_count} 张图片) ..."
+            )
+            result[idx] = message
+            if total_of(result) <= budget_chars:
+                break
+            continue
         if not isinstance(content, str) or len(content) <= 1200:
             continue
         head = content[:800]
@@ -56,9 +85,7 @@ def shrink_tool_outputs(
 def total_of(messages: list[dict[str, Any]]) -> int:
     total = 0
     for message in messages:
-        content = message.get("content")
-        if isinstance(content, str):
-            total += len(content)
+        total += _content_chars(message.get("content"))
         for call in message.get("tool_calls") or []:
             try:
                 total += len(call.get("function", {}).get("arguments") or "")

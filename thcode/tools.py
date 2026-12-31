@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .diff import diff_summary
+from .images import ImageError, load_image_block
 from .security import PathEscapeError, display_path, resolve_in_workspace
 from .skills import SkillRegistry
 
@@ -123,6 +124,23 @@ def _tool_specs(include_use_skill: bool = False) -> list[ToolSpec]:
             },
         ),
     ]
+    specs.append(
+        ToolSpec(
+            name="view_image",
+            description=(
+                "Load an image file from the workspace and return it to you as a viewable "
+                "image (PNG/JPEG/GIF/WEBP/BMP, max 10 MB). Use it to inspect screenshots, "
+                "diagrams, UI mockups, or images referenced by the user."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Image file path relative to workspace."},
+                },
+                "required": ["path"],
+            },
+        )
+    )
     if include_use_skill:
         specs.append(
             ToolSpec(
@@ -177,6 +195,7 @@ class ToolResult:
     ok: bool
     content: str
     summary: str = ""
+    images: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ToolError(Exception):
@@ -233,6 +252,7 @@ class ToolExecutor:
             "replace_in_file": self._replace_in_file,
             "search_files": self._search_files,
             "run_shell": self._run_shell,
+            "view_image": self._view_image,
         }
         if self.skills:
             handlers["use_skill"] = self._use_skill
@@ -463,3 +483,21 @@ class ToolExecutor:
         )
         body = truncate_head_tail(skill.body, self.max_output_chars)
         return ToolResult(True, header + body, f"已加载技能 {skill.name}")
+
+    def _view_image(self, args: dict[str, Any]) -> ToolResult:
+        path = args.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolError("缺少有效的 path 参数")
+        try:
+            block = load_image_block(path, workspace=self.workspace)
+        except ImageError as exc:
+            raise ToolError(str(exc)) from exc
+        resolved = resolve_in_workspace(path, self.workspace)
+        size_kb = max(1, resolved.stat().st_size // 1024)
+        summary = f"已加载图片 {display_path(resolved, self.workspace)}（{size_kb} KB）"
+        return ToolResult(
+            True,
+            f"图片 {display_path(resolved, self.workspace)} 已随本条工具结果提供，请直接查看。",
+            summary,
+            images=[block],
+        )
