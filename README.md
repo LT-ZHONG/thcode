@@ -118,21 +118,21 @@ thcode --no-save exec "..."       # 不保存本次会话
 - `exec` 模式下按 Ctrl-C：打印「已中断」并以退出码 130 结束。
 - 意外的其他异常同样会回滚半截的本轮消息，不会留下悬空的 `tool_calls`。
 
-### 撤销修改（/undo）
+### 撤销修改
 
 - `write_file` / `replace_in_file` 每次真正写入前，会把修改前的完整内容记入撤销栈（`run_shell` 不纳入，影响面不可控）。
 - REPL 中 `/undo` 撤销最近一次文件修改并恢复原内容（若文件是新建的则删除）；`/undo 3` 连续撤销 3 次；`/undo list` 查看可撤销列表。
 - 撤销栈落盘在会话目录 `<session-id>.undo.json`，配合 `--continue` / `--resume` 可在重启后继续撤销；`/clear` 开启新会话时清空撤销栈。
 - 被拒绝的写入不会进入撤销栈。
 
-### 项目说明（AGENTS.md）
+### AGENTS.md
 
 - 启动/重置会话时自动读取当前工作区及其仓库根（含 `.git` / `pyproject.toml` / `package.json` 等标记的最近上级目录）中的 `AGENTS.md`，注入到 system prompt 的「项目说明」段；无 `AGENTS.md` 时回退读取同目录的 `CLAUDE.md`，两者都存在时优先 `AGENTS.md`。
 - 仓库根与工作区两级文件可同时生效（上层在前）；单文件超过 16 KB（或 12000 字符）会截断并标注。
 - 只读取固定文件名，符号链接指向搜索范围之外时会被忽略。
 - 仅在创建/重置会话（启动、`/clear`、`/resume`）时读取；修改 `AGENTS.md` 后重启会话或 `/clear` 生效。
 
-### 技能（skills）
+### 技能
 
 技能是一份可复用的操作手册（Markdown + frontmatter），模型按需加载，不占用常驻上下文。
 
@@ -164,7 +164,7 @@ description: 按 Conventional Commits 规范生成 Git 提交信息
 - 存在可用技能时，向模型额外提供 `use_skill(name)` 工具，调用后返回技能完整正文；
 - `/skills` 列出当前已加载的技能及来源；修改技能文件后重启会话即可生效。
 
-### 图片（多模态输入）
+### 多模态输入
 
 支持两条看图路径（需要所选模型支持视觉输入，如 `openai/gpt-6.2-sol`）：
 
